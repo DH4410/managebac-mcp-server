@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { Browser, BrowserContext, Locator, Page, chromium } from "playwright";
+import { APIResponse, Browser, BrowserContext, Locator, Page, chromium } from "playwright";
 import { ManageBacConfig, requireCredentials } from "./config.js";
 import { LinkSummary, PageSnapshot } from "./types.js";
 
@@ -70,6 +70,15 @@ export class ManageBacWebClient {
 
   async getPage(pathOrUrl: string): Promise<Page> {
     return this.goto(pathOrUrl);
+  }
+
+  async fetchAuthenticated(pathOrUrl: string): Promise<APIResponse> {
+    await this.ensureLoggedIn();
+    if (!this.context) {
+      throw new Error("No authenticated browser context available.");
+    }
+
+    return this.context.request.get(this.urlFor(pathOrUrl), { timeout: this.config.timeoutMs });
   }
 
   async snapshotCurrentPage(page: Page): Promise<PageSnapshot> {

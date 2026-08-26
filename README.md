@@ -4,7 +4,7 @@
 
 # ManageBac MCP Server
 
-A local MCP server that lets AI agents (Claude Code, Claude Desktop, OpenCode, etc.) read your [ManageBac](https://www.managebac.com/) deadlines, grades, and GPA.
+A local MCP server that lets AI agents (Claude Code, Claude Desktop, OpenCode, ChatGPT, etc.) read and interact with your [ManageBac](https://www.managebac.com/) account: deadlines, grades, announcements, resources, and assignment submission.
 
 It logs in through a real browser window (you sign in once), saves the session locally, and reuses it — your password is never stored or sent anywhere.
 
@@ -15,16 +15,24 @@ It logs in through a real browser window (you sign in once), saves the session l
 - `managebac_get_grades` / `managebac_get_class_grades` / `managebac_get_recent_class_grades` — grade entries
 - `managebac_get_gpa` / `managebac_get_class_gpa` — GPA as shown on the page (never estimated)
 - `managebac_get_class_grade_weights` — category weighting for a class
+- `managebac_get_announcements` — announcements/notices from the school and class pages
+- `managebac_get_class_resources` — downloadable files/resources (classwork, materials) for a class
+- `managebac_download_file` — download a file (an attachment or resource href) as base64
+- `managebac_get_assignment_details` — rubric, instructions, and attachments for one assignment
+- `managebac_submit_assignment` — attach a file (from disk, or base64 for clients like ChatGPT without local file access) or text to an assignment; always dry-runs first
+- `managebac_get_cas_info` / `managebac_get_ee_info` — CAS/Extended Essay reflections, once unlocked
 - `managebac_check_session` / `managebac_runtime_info` — session health and process diagnostics
 - `managebac_list_links` / `managebac_debug_snapshot` — debugging helpers for finding page paths
+
+Announcements and resources are best-effort: ManageBac's page structure varies by school, so if results look thin, ask the agent to use `managebac_list_links` or `managebac_debug_snapshot` to find the right page and pass it as `path`.
 
 ## Install
 
 Requires Node.js 20+.
 
 ```bash
-git clone https://github.com/DH4410/managebac-mcp.git
-cd managebac-mcp
+git clone https://github.com/DH4410/managebac-mcp-server.git
+cd managebac-mcp-server
 npm install
 npm run build
 npm run install-browser   # first time only, installs Chromium for Playwright
@@ -55,10 +63,10 @@ Most MCP clients (Claude Code, Claude Desktop, OpenCode, Cursor) run MCP servers
   "mcpServers": {
     "managebac": {
       "command": "node",
-      "args": ["/absolute/path/to/managebac-mcp/dist/index.js"],
+      "args": ["/absolute/path/to/managebac-mcp-server/dist/index.js"],
       "env": {
         "MANAGEBAC_BASE_URL": "https://your-school.managebac.com",
-        "MANAGEBAC_STORAGE_STATE": "/absolute/path/to/managebac-mcp/.managebac/storage-state.json"
+        "MANAGEBAC_STORAGE_STATE": "/absolute/path/to/managebac-mcp-server/.managebac/storage-state.json"
       }
     }
   }
@@ -69,38 +77,32 @@ For Claude Code specifically, put this in `.mcp.json` at the repo root, then run
 
 ## Connect it to ChatGPT
 
-ChatGPT only connects to MCP servers over a URL (not a local process), so you need to give your local server a temporary public URL and a secret token to protect it. Your ManageBac login still never leaves your machine — only the tool responses cross the tunnel, and only while you're using it.
+ChatGPT only connects to MCP servers over a URL (not a local process), so your local server needs a temporary public URL and a secret token to protect it. Your ManageBac login still never leaves your machine — only the tool responses cross the tunnel, and only while you're using it.
 
-**1. Turn on HTTP mode.** Add to your `.env`:
-
-```env
-MCP_TRANSPORT=http
-MCP_HTTP_PORT=3939
-MCP_HTTP_TOKEN=replace-with-a-long-random-secret
-```
-
-Generate a random token instead of typing one, e.g. `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`.
-
-Start the server:
+**Quickest path — one command:**
 
 ```bash
-npm start
+npm install cloudflared   # one-time; downloads the cloudflared binary (~40MB)
+npm run chatgpt
 ```
 
-**2. Expose it with a tunnel.** Any tool that gives you an HTTPS URL pointing at `localhost:3939` works. Using [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/) (no account needed for a quick test):
+This builds the server, starts it in HTTP mode, opens a Cloudflare quick tunnel, and prints a block like:
 
-```bash
-cloudflared tunnel --url http://localhost:3939
+```
+=================================================
+ ChatGPT connector settings
+=================================================
+ URL:   https://random-words.trycloudflare.com/mcp
+ Auth:  Bearer token
+ Token: 9f2a1c...
+=================================================
 ```
 
-It prints a URL like `https://random-words.trycloudflare.com`. Your MCP endpoint is that URL plus `/mcp`.
+In ChatGPT: **Settings → Connectors → Advanced/Developer mode → Add connector**, then paste the URL and set Authentication to Bearer token with the printed token.
 
-**3. Add it as a connector in ChatGPT.** In ChatGPT, go to Settings → Connectors → Advanced/Developer mode, add a new connector, and set:
+Keep the terminal open while you want ChatGPT to have access — closing it (or Ctrl+C) stops both the tunnel and the server. The URL and token are new every time you run the command, so re-paste them into ChatGPT after a restart.
 
-- **URL:** `https://random-words.trycloudflare.com/mcp`
-- **Authentication:** Bearer token, using the `MCP_HTTP_TOKEN` value from step 1
-
-The tunnel URL changes every time you restart `cloudflared` (unless you set up a named tunnel), so you'll need to update it in ChatGPT after a restart. Keep the terminal running both `npm start` and `cloudflared` open while you want ChatGPT to have access; close them when you're done.
+**Manual path** (if you'd rather not add the `cloudflared` package): set `MCP_TRANSPORT=http`, `MCP_HTTP_PORT=3939`, and `MCP_HTTP_TOKEN=<a long random value>` in `.env`, run `npm start`, then point any HTTPS tunnel tool (e.g. `cloudflared tunnel --url http://localhost:3939` if you already have `cloudflared` installed separately) at port 3939 and use `<tunnel-url>/mcp` + your token in ChatGPT the same way.
 
 ## Notes
 

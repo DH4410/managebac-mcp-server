@@ -17,7 +17,8 @@
     "install-browser": "npx playwright install chromium",
     "inspect": "npx @modelcontextprotocol/inspector node dist/index.js",
     "test-tools": "tsx scripts/test-all-tools.ts",
-    "typecheck-all": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit"
+    "typecheck-all": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.scripts.json --noEmit",
+    "chatgpt": "npm run build && node scripts/start-chatgpt.mjs"
   },
   "keywords": [
     "mcp",

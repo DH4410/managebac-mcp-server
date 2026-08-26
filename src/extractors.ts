@@ -1,6 +1,7 @@
 import { Page } from "playwright";
 import * as chrono from "chrono-node";
 import {
+  AnnouncementItem,
   AssignmentDetails,
   AttachmentSummary,
   DeadlineItem,
@@ -10,10 +11,11 @@ import {
   ProgramInfo,
   ProgramReflection,
   RawExtractedItem,
+  ResourceItem,
   RubricCriterion,
 } from "./types.js";
 
-type ItemKind = "deadline" | "grade";
+type ItemKind = "deadline" | "grade" | "announcement";
 type DeadlineCategory = NonNullable<DeadlineItem["category"]>;
 
 export async function extractRawItems(page: Page, kind: ItemKind): Promise<RawExtractedItem[]> {
@@ -22,6 +24,8 @@ export async function extractRawItems(page: Page, kind: ItemKind): Promise<RawEx
       /\b(task|deadline|due|assignment|assessment|event|submit|submitted|missing|overdue|upcoming|today|tomorrow)\b/i;
     const gradeKeywords =
       /\b(grade|score|mark|points?|rubric|criteria|criterion|achievement|percent|percentage|gpa|term|semester)\b/i;
+    const announcementKeywords =
+      /\b(announcement|notice|bulletin|posted|news|update|reminder|message)\b/i;
     const dateish =
       /\b(today|tomorrow|yesterday|mon|tue|wed|thu|fri|sat|sun|jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec|\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?|\d{4}[/-]\d{1,2}[/-]\d{1,2})\b/i;
     const scoreish =
@@ -40,7 +44,8 @@ export async function extractRawItems(page: Page, kind: ItemKind): Promise<RawEx
             "[class*='assessment' i]",
             "[class*='event' i]",
           ]
-        : [
+        : itemKind === "grade"
+        ? [
             "tr",
             "li",
             "article",
@@ -51,6 +56,17 @@ export async function extractRawItems(page: Page, kind: ItemKind): Promise<RawEx
             "[class*='assessment' i]",
             "[class*='assignment' i]",
             "[class*='result' i]",
+          ]
+        : [
+            "li",
+            "article",
+            ".card",
+            ".list-group-item",
+            "[class*='announcement' i]",
+            "[class*='notice' i]",
+            "[class*='bulletin' i]",
+            "[class*='post' i]",
+            "[class*='message' i]",
           ];
 
     const elements = new Set<Element>();
@@ -74,7 +90,9 @@ export async function extractRawItems(page: Page, kind: ItemKind): Promise<RawEx
       const useful =
         itemKind === "deadline"
           ? deadlineKeywords.test(text) || dateish.test(text)
-          : gradeKeywords.test(text) || scoreish.test(text);
+          : itemKind === "grade"
+          ? gradeKeywords.test(text) || scoreish.test(text)
+          : announcementKeywords.test(text);
       if (!useful) {
         continue;
       }
@@ -174,6 +192,28 @@ export function toDeadlineItems(
       };
     })
     .filter((item) => item.dueDateText || /\b(due|deadline|today|tomorrow|overdue|upcoming)\b/i.test(item.rawText));
+}
+
+export function toAnnouncementItems(
+  rawItems: RawExtractedItem[],
+  sourceUrl: string,
+  referenceDate = new Date(),
+): AnnouncementItem[] {
+  return rawItems.map((raw) => {
+    const parsedDate = parseDate(raw.text, referenceDate);
+    const author = firstMatch(raw.text, /(?:posted by|by)\s+([A-Z][\w.'-]+(?:\s+[A-Z][\w.'-]+)*)/i);
+
+    return {
+      title: chooseTitle(raw),
+      excerpt: raw.text.slice(0, 600),
+      dateText: parsedDate?.text,
+      author,
+      course: raw.nearbyHeading,
+      sourceUrl,
+      href: raw.href,
+      rawText: raw.text,
+    };
+  });
 }
 
 export function extractAllTasksDeadlinesFromText(
@@ -330,6 +370,30 @@ export function dedupeDeadlines(items: DeadlineItem[]): DeadlineItem[] {
     const key = [item.title, item.course ?? "", item.dueDateText ?? "", item.rawText.slice(0, 120)]
       .join("|")
       .toLowerCase();
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+export function dedupeAnnouncements(items: AnnouncementItem[]): AnnouncementItem[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const key = [item.title, item.dateText ?? "", item.rawText.slice(0, 120)].join("|").toLowerCase();
+    if (seen.has(key)) {
+      return false;
+    }
+    seen.add(key);
+    return true;
+  });
+}
+
+export function dedupeResources(items: ResourceItem[]): ResourceItem[] {
+  const seen = new Set<string>();
+  return items.filter((item) => {
+    const key = item.href.toLowerCase();
     if (seen.has(key)) {
       return false;
     }
@@ -749,6 +813,60 @@ async function extractAttachments(page: Page): Promise<AttachmentSummary[]> {
           .filter((item) => item.name.length > 0 && item.url.length > 0),
     )
     .catch(() => [] as AttachmentSummary[]);
+}
+
+const FILE_EXTENSION_PATTERN =
+  /\.(pdf|docx?|pptx?|xlsx?|csv|zip|rar|txt|rtf|jpe?g|png|gif|mp4|mov|mp3|wav|key|pages|numbers)(\?|#|$)/i;
+
+export async function extractResourceLinks(page: Page, sourceUrl: string, course?: string): Promise<ResourceItem[]> {
+  const links = await page
+    .$$eval(
+      [
+        ".resources a[href]",
+        ".resource-list a[href]",
+        ".classwork a[href]",
+        ".materials a[href]",
+        ".files a[href]",
+        ".attachments a[href]",
+        "a[href*='/download/']",
+        "a[href*='/attachment/']",
+        "a[href*='amazonaws.com']",
+        "a[href*='blob.core.windows.net']",
+        "a[href]",
+      ].join(", "),
+      (anchors) =>
+        anchors.map((a) => ({
+          text: (a.textContent ?? "").replace(/\s+/g, " ").trim(),
+          href: (a as HTMLAnchorElement).href,
+        })),
+    )
+    .catch(() => [] as Array<{ text: string; href: string }>);
+
+  const seen = new Set<string>();
+  const items: ResourceItem[] = [];
+  for (const link of links) {
+    if (!link.href || seen.has(link.href)) {
+      continue;
+    }
+
+    const looksLikeFile =
+      FILE_EXTENSION_PATTERN.test(link.href) ||
+      /\/(download|attachment|resource|material)s?\//i.test(link.href) ||
+      /amazonaws\.com|blob\.core\.windows\.net/i.test(link.href);
+    if (!looksLikeFile) {
+      continue;
+    }
+
+    seen.add(link.href);
+    items.push({
+      title: link.text || link.href.split("/").pop() || link.href,
+      href: link.href,
+      course,
+      sourceUrl,
+    });
+  }
+
+  return items;
 }
 
 async function extractRubricTable(page: Page): Promise<RubricCriterion[]> {

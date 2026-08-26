@@ -115,3 +115,30 @@ export interface ProgramInfo {
   notes: string[];
   sourceUrl?: string;
 }
+
+export interface ResourceItem {
+  title: string;
+  href: string;
+  course?: string;
+  sourceUrl: string;
+}
+
+export interface AnnouncementItem {
+  title: string;
+  excerpt: string;
+  dateText?: string;
+  author?: string;
+  course?: string;
+  sourceUrl: string;
+  href?: string;
+  rawText: string;
+}
+
+export interface DownloadedFile {
+  fileName: string;
+  contentType: string;
+  byteLength: number;
+  base64: string;
+  truncated: boolean;
+  sourceUrl: string;
+}

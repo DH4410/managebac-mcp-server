@@ -20,7 +20,7 @@ const server = new McpServer({
   version: "1.0.0",
 });
 
-type SlimProfile = "items" | "gpa";
+type SlimProfile = "items" | "gpa" | "resources";
 
 server.registerTool(
   "managebac_check_session",
@@ -254,6 +254,89 @@ server.registerTool(
 );
 
 server.registerTool(
+  "managebac_get_announcements",
+  {
+    description:
+      "Get announcements/notices posted on ManageBac (school-wide and class pages). Best-effort: if results look thin, use managebac_list_links or managebac_debug_snapshot to find the right announcements page and pass it as path.",
+    inputSchema: {
+      maxItems: z.number().int().min(1).max(200).optional().describe("Maximum announcements to return. Defaults to 30."),
+      path: z
+        .string()
+        .optional()
+        .describe("Optional ManageBac path or URL to scrape instead of automatic discovery."),
+    },
+  },
+  async ({ maxItems, path }) =>
+    runTool(
+      () =>
+        service.getAnnouncements({
+          maxItems: maxItems ?? 30,
+          path,
+        }),
+      { slim: "items" },
+    ),
+);
+
+server.registerTool(
+  "managebac_get_class_resources",
+  {
+    description:
+      "List downloadable files/resources (classwork, materials) for one ManageBac class. Returns title + href for each file; pass an href to managebac_download_file to fetch its contents. Best-effort: if results look thin, use managebac_list_links on the class page to find the right resources tab and pass it as path.",
+    inputSchema: {
+      classId: z.string().optional().describe("ManageBac class id, usually found in /classes/{id}."),
+      className: z.string().optional().describe("Class/course name substring. Use managebac_get_classes first if unsure."),
+      path: z.string().optional().describe("Direct class path or URL."),
+      maxItems: z.number().int().min(1).max(200).optional().describe("Maximum resource items to return. Defaults to 50."),
+    },
+  },
+  async ({ classId, className, path, maxItems }) =>
+    runTool(
+      () =>
+        service.getClassResources({
+          classId,
+          className,
+          path,
+          maxItems: maxItems ?? 50,
+        }),
+      { slim: "resources" },
+    ),
+);
+
+server.registerTool(
+  "managebac_download_file",
+  {
+    description:
+      "Download a file from ManageBac (an attachment or resource href, e.g. from managebac_get_assignment_details or managebac_get_class_resources) using the authenticated session, and return its bytes as base64.",
+    inputSchema: {
+      url: z.string().describe("Full URL or path to the file, from an attachment/resource href."),
+      maxBytes: z
+        .number()
+        .int()
+        .min(1024)
+        .max(20_000_000)
+        .optional()
+        .describe("Maximum bytes to return before truncating. Defaults to 8,000,000 (~8MB)."),
+    },
+  },
+  async ({ url, maxBytes }) => {
+    return serialize(async () => {
+      try {
+        const result = await service.downloadFile(url, maxBytes ?? 8_000_000);
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify({ fileName: result.fileName, contentType: result.contentType, byteLength: result.byteLength, truncated: result.truncated, sourceUrl: result.sourceUrl }) },
+            { type: "resource" as const, resource: { uri: result.sourceUrl, mimeType: result.contentType, blob: result.base64 } },
+          ],
+        };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return { isError: true as const, content: [{ type: "text" as const, text: message }] };
+      }
+    });
+  },
+);
+
+server.registerTool(
   "managebac_list_links",
   {
     description: "List links visible on an authenticated ManageBac page. Useful for finding exact class/task paths.",
@@ -299,7 +382,7 @@ server.registerTool(
   "managebac_submit_assignment",
   {
     description:
-      "Attach a file or text response to a ManageBac assignment. Always defaults to dryRun: true — set dryRun: false only after reviewing the screenshot preview returned by the dry run.",
+      "Attach a file or text response to a ManageBac assignment. Always defaults to dryRun: true — set dryRun: false only after reviewing the screenshot preview returned by the dry run. To upload a file from a client that has no filesystem access to this machine (e.g. ChatGPT), send fileBase64 + fileName instead of filePath.",
     inputSchema: {
       path: z
         .string()
@@ -309,7 +392,12 @@ server.registerTool(
       filePath: z
         .string()
         .optional()
-        .describe("Absolute path to the file to upload (e.g. C:/Users/you/essay.pdf)."),
+        .describe("Absolute path to a file already on this machine (e.g. C:/Users/you/essay.pdf)."),
+      fileBase64: z
+        .string()
+        .optional()
+        .describe("Base64-encoded file content to upload. Use this (with fileName) instead of filePath when the caller can't reference a path on this machine."),
+      fileName: z.string().optional().describe("File name to use with fileBase64, including extension (e.g. essay.pdf)."),
       textResponse: z.string().optional().describe("Text/comment to enter in the submission text area."),
       dryRun: z
         .boolean()
@@ -317,11 +405,11 @@ server.registerTool(
         .describe("true (default): attach file and screenshot the modal without clicking Submit. false: complete the real submission."),
     },
   },
-  async ({ path, taskId, filePath, textResponse, dryRun }) => {
+  async ({ path, taskId, filePath, fileBase64, fileName, textResponse, dryRun }) => {
     const isDryRun = dryRun ?? true;
     return serialize(async () => {
       try {
-        const result = await service.submitAssignment({ path, taskId, filePath, textResponse, dryRun: isDryRun });
+        const result = await service.submitAssignment({ path, taskId, filePath, fileBase64, fileName, textResponse, dryRun: isDryRun });
         const { screenshotBase64, ...rest } = result;
         const content: Array<
           { type: "text"; text: string } | { type: "image"; data: string; mimeType: string }
@@ -417,7 +505,8 @@ function sanitizeForSlim(value: unknown, slim: SlimProfile): unknown {
 
   const result: Record<string, unknown> = {};
   for (const [key, child] of Object.entries(value)) {
-    if (["rawText", "href", "sourceUrl", "pagesVisited"].includes(key)) {
+    const stripKeys = slim === "resources" ? ["rawText", "sourceUrl", "pagesVisited"] : ["rawText", "href", "sourceUrl", "pagesVisited"];
+    if (stripKeys.includes(key)) {
       continue;
     }
 

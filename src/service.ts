@@ -1,34 +1,44 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { ManageBacWebClient } from "./managebacWebClient.js";
 import {
   CAS_SEEDS,
   EE_SEEDS,
   computeGpaSummary,
+  dedupeAnnouncements,
   dedupeDeadlines,
   dedupeGrades,
+  dedupeResources,
   extractAllTasksDeadlinesFromText,
   extractAssignmentDetails,
   extractCriterionScoresFromText,
   extractProgramInfo,
   extractRawItems,
+  extractResourceLinks,
   extractTasksAndDeadlinesFromText,
   performSubmission,
+  toAnnouncementItems,
   toDeadlineItems,
   toGradeItems,
 } from "./extractors.js";
 import {
+  AnnouncementItem,
   AssignmentDetails,
   ClassSummary,
   DeadlineItem,
+  DownloadedFile,
   GpaSummary,
   GradeItem,
   GradeWeightItem,
   LinkSummary,
   PageSnapshot,
   ProgramInfo,
+  ResourceItem,
   SubmissionResult,
 } from "./types.js";
 
-type DiscoveryKind = "deadline" | "grade";
+type DiscoveryKind = "deadline" | "grade" | "resource" | "announcement";
 
 interface DiscoveryResult {
   snapshots: PageSnapshot[];
@@ -66,6 +76,15 @@ interface ClassWeightOptions extends ClassSelector {
   maxItems: number;
 }
 
+interface AnnouncementOptions {
+  maxItems: number;
+  path?: string;
+}
+
+interface ClassResourceOptions extends ClassSelector {
+  maxItems: number;
+}
+
 const CLASS_SEEDS = ["/", "/student", "/student/dashboard", "/student/classes", "/classes"];
 
 type DeadlineView = "upcoming" | "past" | "overdue" | "all";
@@ -83,6 +102,16 @@ const GRADE_SEEDS = [
   "/student/reports",
   "/reports",
   "/student/transcript",
+];
+
+const ANNOUNCEMENT_SEEDS = [
+  "/",
+  "/student",
+  "/student/dashboard",
+  "/student/announcements",
+  "/announcements",
+  "/student/news",
+  "/student/notices",
 ];
 
 export class ManageBacService {
@@ -252,6 +281,77 @@ export class ManageBacService {
     };
   }
 
+  async getAnnouncements(options: AnnouncementOptions): Promise<{
+    items: AnnouncementItem[];
+    pagesVisited: string[];
+    errors: Array<{ path: string; message: string }>;
+  }> {
+    const discovery = await this.discover("announcement", options.path);
+    const items: AnnouncementItem[] = [];
+
+    for (const snapshot of discovery.snapshots) {
+      const page = await this.client.goto(snapshot.url);
+      const raw = await extractRawItems(page, "announcement");
+      items.push(...toAnnouncementItems(raw, snapshot.url));
+    }
+
+    return {
+      items: dedupeAnnouncements(items).slice(0, options.maxItems),
+      pagesVisited: discovery.snapshots.map((snapshot) => snapshot.url),
+      errors: discovery.errors,
+    };
+  }
+
+  async getClassResources(options: ClassResourceOptions): Promise<{
+    class: ClassSummary;
+    items: ResourceItem[];
+    pagesVisited: string[];
+    errors: Array<{ path: string; message: string }>;
+  }> {
+    const target = await this.resolveClass(options);
+    const discovery = await this.discoverClass("resource", target);
+    const items: ResourceItem[] = [];
+
+    for (const snapshot of discovery.snapshots) {
+      const page = await this.client.goto(snapshot.url);
+      items.push(...(await extractResourceLinks(page, snapshot.url, target.name)));
+    }
+
+    return {
+      class: target,
+      items: dedupeResources(items).slice(0, options.maxItems),
+      pagesVisited: discovery.snapshots.map((snapshot) => snapshot.url),
+      errors: discovery.errors,
+    };
+  }
+
+  async downloadFile(url: string, maxBytes: number): Promise<DownloadedFile> {
+    await this.client.ensureLoggedIn();
+    const response = await this.client.fetchAuthenticated(url);
+
+    if (!response.ok()) {
+      throw new Error(`Failed to download ${url}: HTTP ${response.status()} ${response.statusText()}`);
+    }
+
+    const body = await response.body();
+    const truncated = body.byteLength > maxBytes;
+    const bytes = truncated ? body.subarray(0, maxBytes) : body;
+
+    const contentDisposition = response.headers()["content-disposition"];
+    const dispositionName = contentDisposition?.match(/filename\*?=(?:UTF-8'')?"?([^";\n]+)"?/i)?.[1];
+    const urlName = url.split("/").pop()?.split("?")[0];
+    const fileName = decodeURIComponent(dispositionName || urlName || "download");
+
+    return {
+      fileName,
+      contentType: response.headers()["content-type"] ?? "application/octet-stream",
+      byteLength: body.byteLength,
+      base64: bytes.toString("base64"),
+      truncated,
+      sourceUrl: url,
+    };
+  }
+
   async getClassDeadlines(options: ClassDeadlineOptions): Promise<{
     class: ClassSummary;
     items: DeadlineItem[];
@@ -409,7 +509,13 @@ export class ManageBacService {
   }
 
   private async discover(kind: DiscoveryKind, pathOverride?: string): Promise<DiscoveryResult> {
-    const seeds = pathOverride ? [pathOverride] : kind === "deadline" ? deadlinePathsForView("upcoming") : [...GRADE_SEEDS];
+    const seeds = pathOverride
+      ? [pathOverride]
+      : kind === "deadline"
+      ? deadlinePathsForView("upcoming")
+      : kind === "announcement"
+      ? [...ANNOUNCEMENT_SEEDS]
+      : [...GRADE_SEEDS];
     return this.crawl(kind, seeds, pathOverride ? 1 : kind === "deadline" ? 12 : 18);
   }
 
@@ -500,6 +606,8 @@ export class ManageBacService {
     path?: string;
     taskId?: string;
     filePath?: string;
+    fileBase64?: string;
+    fileName?: string;
     textResponse?: string;
     dryRun: boolean;
   }): Promise<SubmissionResult> {
@@ -509,27 +617,47 @@ export class ManageBacService {
       throw new Error("Provide path or taskId for the assignment to submit.");
     }
 
-    if (!options.filePath && !options.textResponse) {
-      throw new Error("Provide filePath (absolute path to file) or textResponse (text content) to submit.");
+    if (!options.filePath && !options.fileBase64 && !options.textResponse) {
+      throw new Error(
+        "Provide filePath (absolute path to a file already on this machine), fileBase64 with fileName (for a file sent by the client, e.g. ChatGPT), or textResponse.",
+      );
     }
 
-    const page = await this.client.getPage(targetPath);
-    const assignmentUrl = page.url();
+    let filePath = options.filePath;
+    let tempDir: string | undefined;
+    if (!filePath && options.fileBase64) {
+      if (!options.fileName) {
+        throw new Error("fileName is required when uploading via fileBase64.");
+      }
+      const safeName = options.fileName.replace(/[\\/:*?"<>|]/g, "_");
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "managebac-upload-"));
+      filePath = path.join(tempDir, safeName);
+      await fs.writeFile(filePath, Buffer.from(options.fileBase64, "base64"));
+    }
 
-    const result = await performSubmission(page, assignmentUrl, {
-      filePath: options.filePath,
-      textResponse: options.textResponse,
-      dryRun: options.dryRun,
-    });
+    try {
+      const page = await this.client.getPage(targetPath);
+      const assignmentUrl = page.url();
 
-    return {
-      dryRun: options.dryRun,
-      assignmentUrl,
-      fileName: result.fileName,
-      validated: result.validated,
-      message: result.message,
-      screenshotBase64: result.screenshotBase64,
-    };
+      const result = await performSubmission(page, assignmentUrl, {
+        filePath,
+        textResponse: options.textResponse,
+        dryRun: options.dryRun,
+      });
+
+      return {
+        dryRun: options.dryRun,
+        assignmentUrl,
+        fileName: result.fileName,
+        validated: result.validated,
+        message: result.message,
+        screenshotBase64: result.screenshotBase64,
+      };
+    } finally {
+      if (tempDir) {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
   }
 
   async getCasInfo(): Promise<ProgramInfo> {
@@ -693,6 +821,10 @@ function relevantLinks(links: LinkSummary[], kind: DiscoveryKind, baseUrl: strin
   const pattern =
     kind === "deadline"
       ? /\b(task|tasks|unit|units|deadline|assignment|assessment|calendar|upcoming|todo|class|course|view all tasks)\b/i
+      : kind === "resource"
+      ? /\b(resource|resources|material|materials|classwork|file|files|download|document|class|course|unit)\b/i
+      : kind === "announcement"
+      ? /\b(announcement|announcements|notice|notices|bulletin|news|class|course)\b/i
       : /\b(grade|score|mark|report|transcript|class|course|task|unit|assessment|result)\b/i;
 
   return links.filter((link) => {
@@ -716,9 +848,16 @@ function classPathVariants(pathname: string, kind: DiscoveryKind): string[] {
   }
 
   const classRoot = match[1];
-  return kind === "deadline"
-    ? [`${classRoot}/units`, `${classRoot}/core_tasks`]
-    : [`${classRoot}/grades`, `${classRoot}/reports`, `${classRoot}/core_tasks`];
+  if (kind === "deadline") {
+    return [`${classRoot}/units`, `${classRoot}/core_tasks`];
+  }
+  if (kind === "resource") {
+    return [`${classRoot}/resources`, `${classRoot}/classwork`, `${classRoot}/units`, `${classRoot}/files`];
+  }
+  if (kind === "announcement") {
+    return [`${classRoot}/announcements`];
+  }
+  return [`${classRoot}/grades`, `${classRoot}/reports`, `${classRoot}/core_tasks`];
 }
 
 function classTargetPaths(path: string, kind: DiscoveryKind): string[] {
@@ -731,6 +870,19 @@ function classTargetPaths(path: string, kind: DiscoveryKind): string[] {
       ? [
           `${root}/units`,
           `${root}/core_tasks`,
+        ]
+      : kind === "resource"
+      ? [
+          `${root}/resources`,
+          `${root}/classwork`,
+          `${root}/materials`,
+          `${root}/units`,
+          `${root}/files`,
+        ]
+      : kind === "announcement"
+      ? [
+          `${root}/announcements`,
+          `${root}/notices`,
         ]
       : [
           `${root}/grades`,
