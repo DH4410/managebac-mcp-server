@@ -67,7 +67,40 @@ Most MCP clients (Claude Code, Claude Desktop, OpenCode, Cursor) run MCP servers
 
 For Claude Code specifically, put this in `.mcp.json` at the repo root, then run `/mcp` and approve the server.
 
-**Note on ChatGPT:** ChatGPT only connects to *remote* (hosted over HTTPS) MCP servers, not local ones like this. This server currently only runs locally, so it isn't installable in ChatGPT as-is.
+## Connect it to ChatGPT
+
+ChatGPT only connects to MCP servers over a URL (not a local process), so you need to give your local server a temporary public URL and a secret token to protect it. Your ManageBac login still never leaves your machine — only the tool responses cross the tunnel, and only while you're using it.
+
+**1. Turn on HTTP mode.** Add to your `.env`:
+
+```env
+MCP_TRANSPORT=http
+MCP_HTTP_PORT=3939
+MCP_HTTP_TOKEN=replace-with-a-long-random-secret
+```
+
+Generate a random token instead of typing one, e.g. `node -e "console.log(require('crypto').randomBytes(24).toString('hex'))"`.
+
+Start the server:
+
+```bash
+npm start
+```
+
+**2. Expose it with a tunnel.** Any tool that gives you an HTTPS URL pointing at `localhost:3939` works. Using [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/do-more-with-tunnels/trycloudflare/) (no account needed for a quick test):
+
+```bash
+cloudflared tunnel --url http://localhost:3939
+```
+
+It prints a URL like `https://random-words.trycloudflare.com`. Your MCP endpoint is that URL plus `/mcp`.
+
+**3. Add it as a connector in ChatGPT.** In ChatGPT, go to Settings → Connectors → Advanced/Developer mode, add a new connector, and set:
+
+- **URL:** `https://random-words.trycloudflare.com/mcp`
+- **Authentication:** Bearer token, using the `MCP_HTTP_TOKEN` value from step 1
+
+The tunnel URL changes every time you restart `cloudflared` (unless you set up a named tunnel), so you'll need to update it in ChatGPT after a restart. Keep the terminal running both `npm start` and `cloudflared` open while you want ChatGPT to have access; close them when you're done.
 
 ## Notes
 

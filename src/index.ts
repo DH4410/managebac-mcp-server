@@ -1,6 +1,9 @@
 #!/usr/bin/env node
+import { createServer as createHttpServer } from "node:http";
+import { timingSafeEqual } from "node:crypto";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import * as z from "zod/v4";
 import { loadConfig } from "./config.js";
 import { ManageBacWebClient } from "./managebacWebClient.js";
@@ -439,9 +442,80 @@ function loadConfigOrExit() {
 
 async function main(): Promise<void> {
   console.error(runtimeBanner(config));
+
+  const transportMode = (process.env.MCP_TRANSPORT || "stdio").trim().toLowerCase();
+  if (transportMode === "http") {
+    await startHttpServer();
+    return;
+  }
+
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  console.error(`managebac-mcp connected pid=${process.pid}`);
+  console.error(`managebac-mcp connected (stdio) pid=${process.pid}`);
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
+async function startHttpServer(): Promise<void> {
+  const token = process.env.MCP_HTTP_TOKEN?.trim();
+  if (!token) {
+    throw new Error(
+      "MCP_TRANSPORT=http requires MCP_HTTP_TOKEN to be set. Pick a long random value and keep it secret " +
+        "— anyone with it can read your ManageBac data through this server.",
+    );
+  }
+
+  const parsedPort = Number.parseInt(process.env.MCP_HTTP_PORT ?? "", 10);
+  const port = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3939;
+
+  const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+  await server.connect(transport);
+
+  const httpServer = createHttpServer((req, res) => {
+    if (req.url !== "/mcp") {
+      res.writeHead(404).end();
+      return;
+    }
+
+    const expected = `Bearer ${token}`;
+    const actual = req.headers.authorization ?? "";
+    if (!safeEqual(actual, expected)) {
+      res.writeHead(401, { "content-type": "application/json" }).end(
+        JSON.stringify({ error: "Unauthorized" }),
+      );
+      return;
+    }
+
+    if (req.method !== "POST") {
+      res.writeHead(405, { "content-type": "application/json" }).end(
+        JSON.stringify({ error: "Method not allowed. Use POST /mcp." }),
+      );
+      return;
+    }
+
+    transport.handleRequest(req, res).catch((error) => {
+      console.error("Error handling MCP request:", error);
+      if (!res.headersSent) {
+        res.writeHead(500, { "content-type": "application/json" }).end(
+          JSON.stringify({ error: "Internal server error" }),
+        );
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once("error", reject);
+    httpServer.listen(port, () => {
+      httpServer.removeListener("error", reject);
+      resolve();
+    });
+  });
+
+  console.error(`managebac-mcp connected (http) pid=${process.pid} port=${port} path=/mcp`);
 }
 
 process.on("SIGINT", () => {
